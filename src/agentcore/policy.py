@@ -21,7 +21,7 @@ from enum import StrEnum
 from typing import Any
 
 from agentcore.config import Settings, WriteMode
-from agentcore.localtools import MEMORY_SERVER
+from agentcore.localtools import FILES_SERVER, MEMORY_SERVER
 from agentcore.mcp.client import split_qualified
 
 # Verbs that only read. Anything not matching these is treated as mutating — unknown
@@ -124,6 +124,12 @@ class Policy:
             # fact about the person, which they can see with /memories and drop
             # with /forget. Requiring a button would mean approving every act of
             # remembering, which is the opposite of what memory is for.
+            return Verdict(Decision.ALLOW)
+
+        if server == FILES_SERVER:
+            # A file sent into the chat the person is talking in, to that person: the
+            # same act as the answer itself, only as an attachment. Nothing leaves the
+            # conversation, so there is nothing a button would protect.
             return Verdict(Decision.ALLOW)
 
         # Unknown namespace: gate rather than guess.

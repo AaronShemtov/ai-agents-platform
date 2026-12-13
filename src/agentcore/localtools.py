@@ -202,6 +202,48 @@ MEMORY_TOOLS: tuple[RemoteTool, ...] = (
 # The ones that read conversations rather than facts, by their bare names.
 _RECALL = frozenset({"search_conversations", "read_conversation", "list_conversations"})
 
+# Sending a file to the person. Dispatched by the loop itself rather than call_local:
+# the file is handed to the front door, which sends it after the answer, so the tool
+# needs the turn's outbox and no database. Offered only to a turn that has a front
+# door able to send files (loop.run(files=True)): an agent called by another agent
+# has nobody to send a file to.
+FILES_SERVER = "files"
+SEND_FILE = f"{FILES_SERVER}__send"
+
+FILE_TOOLS: tuple[RemoteTool, ...] = (
+    RemoteTool(
+        server=FILES_SERVER,
+        name="send",
+        qualified_name=SEND_FILE,
+        description=(
+            "Прислать человеку файл в этот чат — вложением, которое он скачает и "
+            "откроет. Используй, когда результат — файл: код, манифест, скрипт, конфиг, "
+            "CSV, Markdown-документ, отчёт, — или когда ответ не помещается в одно "
+            "сообщение. Только текстовые файлы. Файл придёт после твоего ответа; в "
+            "ответе скажи главное и не пересказывай файл целиком."
+        ),
+        input_schema={
+            "type": "object",
+            "properties": {
+                "filename": {
+                    "type": "string",
+                    "description": "Имя файла с расширением, например deployment.yaml или report.md",
+                },
+                "content": {"type": "string", "description": "Полный текст файла"},
+                "caption": {
+                    "type": "string",
+                    "description": "Короткая подпись к файлу, одной строкой. Необязательно.",
+                },
+            },
+            "required": ["filename", "content"],
+        },
+    ),
+)
+
+
+def file_tools() -> list[RemoteTool]:
+    return list(FILE_TOOLS)
+
 
 def is_local(qualified_name: str) -> bool:
     """Whether this name dispatches in-process rather than to an MCP server."""

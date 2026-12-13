@@ -144,7 +144,10 @@ class FakeLoop:
         self.runs: list[SimpleNamespace] = []
         self.gate: asyncio.Event | None = None
 
-    async def run(self, *, chat, user_text, model, audit, progress, approver, cancel, extra_system):
+    async def run(
+        self, *, chat, user_text, model, audit, progress, approver, cancel, extra_system,
+        user_message=None, files=False,
+    ):
         self.runs.append(
             SimpleNamespace(
                 chat=chat,
@@ -623,7 +626,10 @@ async def test_what_was_read_from_another_conversation_is_not_stored_in_this_one
     not remove; the stub keeps the call answered, so the history stays replayable."""
 
     class ReadingLoop(FakeLoop):
-        async def run(self, *, chat, user_text, model, audit, progress, approver, cancel, extra_system):
+        async def run(
+            self, *, chat, user_text, model, audit, progress, approver, cancel, extra_system,
+            user_message=None, files=False,
+        ):
             chat.append({"role": "user", "content": user_text})
             chat.append(
                 {

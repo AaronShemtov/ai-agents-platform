@@ -25,12 +25,21 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from agentcore import metrics
+from agentcore.attachments import MAX_OUTGOING_FILES, OutgoingFile, drop_binary, outgoing
 from agentcore.audit import AuditLog, Timer
 from agentcore.config import Settings
 from agentcore.llm.azure import RAW_OUTPUT_KEY
 from agentcore.llm.base import LLMClient, LLMError, ToolCall, Usage
-from agentcore.localtools import FORGET, REMEMBER, call_local, is_local, memory_tools
-from agentcore.mcp.client import MCPPool
+from agentcore.localtools import (
+    FORGET,
+    REMEMBER,
+    SEND_FILE,
+    call_local,
+    file_tools,
+    is_local,
+    memory_tools,
+)
+from agentcore.mcp.client import MCPPool, ToolResult
 from agentcore.mcp.toolset import ToolCatalog, build_catalog
 from agentcore.memory import ChatMemory
 from agentcore.policy import Decision, Policy
@@ -58,6 +67,9 @@ class LoopResult:
     tool_calls: int = 0
     tool_duration_ms: int = 0
     tool_names: list[str] = field(default_factory=list)
+    # Files the agent asked to send with files__send, for the front door to deliver
+    # after the answer. Empty for a turn run with files=False.
+    files: list[OutgoingFile] = field(default_factory=list)
 
 
 async def _noop_progress(_: str) -> None:
@@ -133,7 +145,7 @@ class AgentLoop:
         resolve = getattr(self._llm, "provider_for", None)
         return resolve(model) if callable(resolve) else "unknown"
 
-    async def catalog(self, *, force_refresh: bool = False) -> ToolCatalog:
+    async def catalog(self, *, force_refresh: bool = False, files: bool = False) -> ToolCatalog:
         # In-process tools join the remote ones before filtering, so a profile
         # denies `memory__*` exactly the way it denies anything else.
         tools = await self._pool.list_tools(force_refresh=force_refresh)
@@ -141,8 +153,10 @@ class AgentLoop:
         # rows carry no author, so with two the tools would read one's private chat to
         # the other.
         recall = len(self._settings.allowed_user_ids()) == 1
+        # files__send only where there is a chat to send a file to; see localtools.
+        sending = file_tools() if files else []
         return build_catalog(
-            tools + memory_tools(self._store, recall=recall),
+            tools + memory_tools(self._store, recall=recall) + sending,
             is_allowed=self._profile.tool_allowed,
         )
 
@@ -157,9 +171,20 @@ class AgentLoop:
         approver: ApproverFn = _deny_by_default,
         cancel: asyncio.Event | None = None,
         extra_system: str = "",
+        # The user message as the front door built it, when it carries files (see
+        # attachments.user_message); `user_text` is then only what was typed.
+        user_message: dict[str, Any] | None = None,
+        # Whether this turn may send files back: offers files__send and collects them
+        # into LoopResult.files.
+        files: bool = False,
     ) -> LoopResult:
         started = time.monotonic()
-        chat.append({"role": "user", "content": user_text})
+        chat.append(
+            user_message if user_message is not None else {"role": "user", "content": user_text}
+        )
+        outbox: list[OutgoingFile] | None = [] if files else None
+        # A file the model refuses is taken out and the step asked again, once per turn.
+        files_retried = False
 
         # What the agent knows about the person it is talking to, supplied by the
         # caller rather than baked into the profile: the profile is a file in git
@@ -181,7 +206,7 @@ class AgentLoop:
             catalog = ToolCatalog(specs=[], _by_openai_name={}, skipped=[])
             logger.info("model %s is served locally: tools withheld", model)
         else:
-            catalog = await self.catalog()
+            catalog = await self.catalog(files=files)
         token_budget = self._settings.local_max_tokens if local else self.max_tokens
         usage = Usage()
         steps = 0
@@ -232,6 +257,18 @@ class AgentLoop:
                     cached_tokens=0, reasoning_tokens=0,
                     error_type=type(exc).__name__,
                 )
+                # An image or a PDF the model would not take. Left in the transcript it
+                # would be sent, and refused, on every step and every turn after this
+                # one, so it is replaced by a note and the step asked again — once.
+                if (
+                    not files_retried
+                    and _refused_request(exc)
+                    and drop_binary(chat.messages, f"модель их не приняла: {str(exc)[:160]}")
+                ):
+                    files_retried = True
+                    steps -= 1
+                    await progress("📎 Модель не приняла файлы — продолжаю без них")
+                    continue
                 stopped = "llm_error"
                 answer = f"Ошибка модели: {exc}"
                 break
@@ -295,6 +332,7 @@ class AgentLoop:
                     chat_id=chat.chat_id,
                     thread_id=chat.thread_id,
                     notes=memory_notes,
+                    outbox=outbox,
                 )
                 if called:
                     tool_calls += 1
@@ -349,6 +387,7 @@ class AgentLoop:
             tool_calls=tool_calls,
             tool_duration_ms=tool_duration_ms,
             tool_names=tool_names,
+            files=list(outbox or []),
         )
 
     # -- one tool call -------------------------------------------------------
@@ -364,6 +403,7 @@ class AgentLoop:
         chat_id: int | None = None,
         thread_id: int = 0,
         notes: list[str] | None = None,
+        outbox: list[OutgoingFile] | None = None,
     ) -> tuple[str, bool, int]:
         qualified = catalog.resolve(call.name)
         if qualified is None:
@@ -444,7 +484,9 @@ class AgentLoop:
         await progress(f"🔧 {qualified}")
 
         with Timer() as timer:
-            if is_local(qualified):
+            if qualified == SEND_FILE:
+                result = _queue_file(call.arguments, outbox)
+            elif is_local(qualified):
                 # The conversation the turn is in: the reading tools read this agent's
                 # rows only and mark this conversation among the others.
                 result = await call_local(
@@ -471,6 +513,31 @@ class AgentLoop:
             error=None if result.ok else result.text[:200],
         )
         return result.for_model(), True, timer.ms
+
+
+def _queue_file(arguments: dict[str, Any], outbox: list[OutgoingFile] | None) -> ToolResult:
+    """files__send: check the file and hand it to the front door, which sends it after
+    the answer."""
+    if outbox is None:
+        # Not offered without a front door, so only an invented call lands here.
+        return ToolResult(ok=False, text="прислать файл здесь некому: в этом разговоре нет чата")
+    if len(outbox) >= MAX_OUTGOING_FILES:
+        return ToolResult(
+            ok=False, text=f"за один ответ можно прислать не больше {MAX_OUTGOING_FILES} файлов"
+        )
+    file, said = outgoing(arguments)
+    if file is None:
+        return ToolResult(ok=False, text=said)
+    outbox.append(file)
+    return ToolResult(ok=True, text=said)
+
+
+def _refused_request(exc: LLMError) -> bool:
+    """Whether the provider refused the request itself (HTTP 400), as it does for an
+    input it will not take — rather than failing to answer it (429, 5xx, timeouts),
+    which says nothing about the files and must not cost the person their files."""
+    text = str(exc)
+    return text.startswith("BadRequestError") or "Error code: 400" in text
 
 
 def _serialise_call(call: ToolCall) -> dict[str, Any]:

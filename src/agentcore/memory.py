@@ -16,6 +16,8 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any, NamedTuple
 
+from agentcore.attachments import token_estimate
+
 # Rough characters-per-token. Only used to decide when to trim, so being off by 20%
 # costs a little context, not correctness.
 _CHARS_PER_TOKEN = 3.5
@@ -23,6 +25,7 @@ _CHARS_PER_TOKEN = 3.5
 
 def estimate_tokens(messages: list[dict[str, Any]]) -> int:
     chars = 0
+    files = 0
     for message in messages:
         content = message.get("content")
         if isinstance(content, str):
@@ -31,7 +34,10 @@ def estimate_tokens(messages: list[dict[str, Any]]) -> int:
             chars += len(str(content))
         for call in message.get("tool_calls") or []:
             chars += len(str(call))
-    return int(chars / _CHARS_PER_TOKEN)
+        # Images and PDFs travel beside the text as base64; what they cost the model
+        # has nothing to do with the length of that, so they are counted in tokens.
+        files += token_estimate(message)
+    return int(chars / _CHARS_PER_TOKEN) + files
 
 
 # How many turns the start of the history is snapped to. Four is a compromise:

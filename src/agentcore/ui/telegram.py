@@ -28,7 +28,7 @@ from typing import Any
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.constants import ParseMode
-from telegram.error import BadRequest, Forbidden
+from telegram.error import BadRequest, Forbidden, TelegramError
 from telegram.ext import (
     Application,
     CallbackQueryHandler,
@@ -39,6 +39,15 @@ from telegram.ext import (
 )
 
 from agentcore import export, recall
+from agentcore.attachments import (
+    ATTACHMENTS_KEY,
+    MAX_FILE_BYTES,
+    Incoming,
+    OutgoingFile,
+    refusal_for,
+    stored_content,
+    user_message,
+)
 from agentcore.audit import AuditLog
 from agentcore.config import Settings
 from agentcore.localtools import (
@@ -58,6 +67,18 @@ logger = logging.getLogger(__name__)
 MAX_MESSAGE = 3800
 EDIT_INTERVAL = 1.2  # seconds between progress edits
 APPROVAL_TIMEOUT = 600.0  # seconds to wait for a button press
+
+# What Telegram sends a bot for a file, a photo or a recording. Commands never carry
+# one, but a caption can start with "/", so they are excluded the same way as for text.
+FILE_MESSAGES = (
+    filters.PHOTO
+    | filters.Document.ALL
+    | filters.VOICE
+    | filters.AUDIO
+    | filters.VIDEO
+    | filters.VIDEO_NOTE
+    | filters.Sticker.ALL
+)
 
 # Telegram's id for the General topic of a forum. It is never a topic in an incoming
 # message and sending to it is refused ("message thread not found"), so seeing it
@@ -172,7 +193,17 @@ class ProgressReporter:
             await self._bot.delete_message(chat_id=self._chat_id, message_id=self._message_id)
 
 
+class SkippedFile(Exception):
+    """A file that will not be read, with the line that tells the person why."""
+
+
 class TelegramUI:
+    # Several photos or files sent at once arrive as separate messages sharing a
+    # media_group_id, within a fraction of a second of each other. Each one would
+    # start a turn of its own, and every turn after the first would be told the chat
+    # is busy; so the group is collected for this long and answered as one message.
+    ALBUM_WAIT = 1.5
+
     def __init__(
         self,
         *,
@@ -191,6 +222,11 @@ class TelegramUI:
         self._store = store
         self._pending: dict[str, asyncio.Future[bool]] = {}
         self._running: dict[int, asyncio.Event] = {}
+        # media_group_id -> the updates of an album collected so far; see ALBUM_WAIT.
+        self._albums: dict[str, list[Update]] = {}
+        # The tasks that answer an album once it is complete, kept so they are not
+        # garbage-collected half way.
+        self._album_tasks: set[asyncio.Task[None]] = set()
 
     # -- durable memory ------------------------------------------------------
 
@@ -385,7 +421,11 @@ class TelegramUI:
             "/models — какие модели доступны\n"
             "/tools — какие инструменты подключены\n"
             "/status — режимы записи и лимиты\n"
-            "/cancel — прервать текущую задачу",
+            "/cancel — прервать текущую задачу\n\n"
+            "<b>Файлы</b>\n"
+            "Присылай фото, картинки, PDF, текстовые файлы (код, конфиги, логи, CSV) и "
+            ".docx — с вопросом в подписи или без. Несколько сразу — одним сообщением. "
+            "Файлы в ответ присылаю документом.",
             parse_mode=ParseMode.HTML,
         )
 
@@ -573,7 +613,8 @@ class TelegramUI:
     async def cmd_tools(self, update: Update, _ctx: ContextTypes.DEFAULT_TYPE) -> None:
         if not self._authorised(update):
             return await self._refuse(update)
-        catalog = await self._loop.catalog(force_refresh=True)
+        # files=True: a turn here may send files, so the list shows what it is offered.
+        catalog = await self._loop.catalog(force_refresh=True, files=True)
         if not catalog.specs:
             await update.effective_message.reply_text(
                 "Ни одного инструмента не доступно — проверь, что MCP-серверы подняты."
@@ -663,10 +704,137 @@ class TelegramUI:
             logger.warning("command %r reached the message handler; ignoring", text.split()[0])
             return
 
-        status = await update.effective_message.reply_text("Думаю…")
-        progress = ProgressReporter(ctx.bot, chat_id, status.message_id)
+        await self._turn(update, ctx, text=text)
+
+    async def on_files(self, update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+        """A photo, a file or a recording, with or without a caption.
+
+        Several sent at once — an album — are collected first and answered as one
+        message; see ALBUM_WAIT.
+        """
+        if not self._authorised(update):
+            return await self._refuse(update)
+        group = update.effective_message.media_group_id
+        if group:
+            album = self._albums.setdefault(group, [])
+            album.append(update)
+            if len(album) == 1:
+                task = asyncio.create_task(self._answer_album(group, ctx))
+                self._album_tasks.add(task)
+                task.add_done_callback(self._album_tasks.discard)
+            return
+        await self._files_turn([update], ctx)
+
+    async def _answer_album(self, group: str, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+        await asyncio.sleep(self.ALBUM_WAIT)
+        updates = self._albums.pop(group, [])
+        if not updates:
+            return
+        try:
+            await self._files_turn(updates, ctx)
+        except Exception:  # a task nobody awaits: an escaping exception would vanish
+            logger.exception("album turn failed")
+
+    async def _files_turn(self, updates: list[Update], ctx: ContextTypes.DEFAULT_TYPE) -> None:
+        """Download the files of one message (or one album), and answer them as a turn.
+
+        The chat is marked busy before the downloads, not after: they take seconds, and
+        a second message in that window would otherwise start a turn of its own.
+        """
+        first = updates[0]
+        chat_id = first.effective_chat.id
+        if chat_id in self._running:
+            await first.effective_message.reply_text(
+                "Я ещё занят предыдущей задачей, файлы не взял. Пришли их снова, когда "
+                "отвечу, или /cancel — прервать."
+            )
+            return
         cancel = asyncio.Event()
         self._running[chat_id] = cancel
+        handed_over = False
+        try:
+            # In an album only one item usually carries the caption, the first or not.
+            text = "\n\n".join(
+                caption
+                for caption in ((u.effective_message.caption or "").strip() for u in updates)
+                if caption
+            )
+            files: list[Incoming] = []
+            problems: list[str] = []
+            for update in updates:
+                try:
+                    files.append(await self._download(update.effective_message, ctx))
+                except SkippedFile as skipped:
+                    problems.append(str(skipped))
+            message, unreadable = user_message(text, files)
+            problems += unreadable
+            if problems:
+                await first.effective_message.reply_text("\n".join(problems))
+            if message is None:
+                return
+            handed_over = True
+            await self._turn(first, ctx, text=text, message=message, cancel=cancel)
+        finally:
+            if not handed_over:
+                self._running.pop(chat_id, None)
+
+    async def _download(self, message: Any, ctx: ContextTypes.DEFAULT_TYPE) -> Incoming:
+        """The file a message carries, or SkippedFile saying why it was not taken."""
+        if message.photo:
+            # Telegram keeps several sizes of a photo; the last is the largest.
+            photo = message.photo[-1]
+            file_id, size = photo.file_id, photo.file_size
+            name, mime = f"photo-{message.message_id}.jpg", "image/jpeg"
+        elif message.document:
+            document = message.document
+            file_id, size = document.file_id, document.file_size
+            name = document.file_name or f"file-{message.message_id}"
+            mime = document.mime_type or ""
+        elif message.voice or message.audio or message.video or message.video_note:
+            raise SkippedFile("🎤 Голосовые, аудио и видео я пока не понимаю — напиши текстом.")
+        elif message.sticker:
+            raise SkippedFile("Стикеры я не читаю.")
+        else:
+            raise SkippedFile("Такое сообщение я не понимаю.")
+
+        refusal = refusal_for(name, mime)
+        if refusal:
+            raise SkippedFile(refusal)
+        if size and size > MAX_FILE_BYTES:
+            raise SkippedFile(
+                f"{name}: больше 20 МБ — Telegram не даёт ботам скачивать такие файлы."
+            )
+        try:
+            remote = await ctx.bot.get_file(file_id)
+            data = bytes(await remote.download_as_bytearray())
+        except TelegramError as exc:
+            logger.warning("could not download %s: %s", name, exc)
+            raise SkippedFile(f"{name}: не смог скачать файл из Telegram.") from exc
+        return Incoming(name=name, mime=mime, data=data)
+
+    async def _turn(
+        self,
+        update: Update,
+        ctx: ContextTypes.DEFAULT_TYPE,
+        *,
+        text: str,
+        message: dict[str, Any] | None = None,
+        cancel: asyncio.Event | None = None,
+    ) -> None:
+        """One turn of the agent, for a text or for files, answered in the same place.
+
+        `message` is the user message when files came with it; `cancel` is the busy
+        flag when the caller set it already, as _files_turn does.
+        """
+        chat_id = update.effective_chat.id
+        cancel = cancel or asyncio.Event()
+        self._running[chat_id] = cancel
+        try:
+            status = await update.effective_message.reply_text("Думаю…")
+        except Exception:
+            self._running.pop(chat_id, None)
+            raise
+        progress = ProgressReporter(ctx.bot, chat_id, status.message_id)
 
         # The conversation is the topic, not the chat; the busy flag, /cancel and the
         # model stay per chat, as they were.
@@ -686,9 +854,12 @@ class TelegramUI:
                 approver=self._make_approver(ctx, chat_id, key.thread_id),
                 cancel=cancel,
                 extra_system=await self._extra_system(key, model),
+                user_message=message,
+                files=True,
             )
             await progress.finish()
             await self._send_long(update, result.text or "(пустой ответ)")
+            await self._send_files(update, getattr(result, "files", None) or [])
         except Exception as exc:  # a crash in one turn must not kill the poller
             logger.exception("turn failed")
             await progress.finish()
@@ -821,6 +992,22 @@ class TelegramUI:
                 **topic,
             )
 
+    async def _send_files(self, update: Update, files: list[OutgoingFile]) -> None:
+        """The files the agent sent with files__send, after its answer, in the same
+        chat and topic — reply_document routes into a topic the way reply_text does."""
+        for file in files:
+            try:
+                await update.effective_message.reply_document(
+                    document=file.data,
+                    filename=file.name,
+                    caption=file.caption or None,
+                )
+            except TelegramError as exc:
+                logger.warning("could not send file %s: %s", file.name, exc)
+                await update.effective_message.reply_text(
+                    f"Не смог прислать файл {file.name}: {str(exc)[:200]}"
+                )
+
     async def _send_long(self, update: Update, text: str) -> None:
         """Send Markdown as Telegram-renderable HTML, in as many messages as it takes.
 
@@ -865,6 +1052,7 @@ class TelegramUI:
         app.add_handler(CommandHandler("cancel", self.cmd_cancel))
         app.add_handler(CallbackQueryHandler(self.on_callback, pattern=r"^ap:"))
         app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, self.on_message))
+        app.add_handler(MessageHandler(FILE_MESSAGES, self.on_files))
         return app
 
 
@@ -886,6 +1074,12 @@ def _storable(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
                     reading.add(str(call.get("id")))
         if message.get("role") == "tool" and str(message.get("tool_call_id")) in reading:
             message = {**message, "content": RECALL_STUB}
+        if message.get(ATTACHMENTS_KEY):
+            # Images and PDFs are not stored, only the message text with a line per
+            # file; the stored text says so, for the model reading it after a restart.
+            message = {k: v for k, v in message.items() if k != ATTACHMENTS_KEY} | {
+                "content": stored_content(message)
+            }
         out.append(message)
     return out
 

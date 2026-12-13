@@ -48,6 +48,7 @@ from typing import Any
 
 from openai import APIError, AsyncOpenAI
 
+from agentcore.attachments import as_text_only, for_chat, responses_content
 from agentcore.llm.base import LLMError, LLMResponse, ToolCall, Usage
 
 logger = logging.getLogger(__name__)
@@ -86,6 +87,11 @@ class AzureFoundryClient:
         # The GenAI conventions want the provider on every metric. It is a property
         # of the endpoint, not of the model, so it is set where the endpoint is.
         provider: str = "azure.ai.openai",
+        # Whether images and PDFs a person sent go to the model as files. Azure takes
+        # them on both endpoints (see attachments.py); a local Ollama model is given a
+        # line per file instead, since most of them have no eyes and a refused image
+        # would fail every turn after it.
+        attachments: bool = True,
     ) -> None:
         if not base_url:
             raise LLMError(f"{label}_BASE_URL is not set")
@@ -94,6 +100,7 @@ class AzureFoundryClient:
         self._responses_models = responses_models or set()
         self._hosted_tools = list(hosted_tools or [])
         self._provider = provider
+        self._attachments = attachments
         # Merged into every request. The one thing this is actually for: a reasoning
         # model served by Ollama needs reasoning_effort="none", and that is a property
         # of the backend rather than of any single call.
@@ -133,9 +140,14 @@ class AzureFoundryClient:
         messages: list[dict[str, Any]],
         tools: list[dict[str, Any]] | None,
     ) -> LLMResponse:
+        shaped = (
+            for_chat(messages)
+            if self._attachments
+            else as_text_only(messages, "эта модель не принимает файлы, только текст")
+        )
         kwargs: dict[str, Any] = {
             "model": model,
-            "messages": strip_internal(messages),
+            "messages": strip_internal(shaped),
             **self._extra_params,
         }
         # An empty `tools` array is rejected by the API — omit the key entirely when
@@ -296,7 +308,9 @@ def to_responses_input(messages: list[dict[str, Any]]) -> tuple[str, list[dict[s
                 )
             continue
 
-        content = message.get("content")
+        # A user message that carries images or PDFs becomes input_text plus one
+        # input_image or input_file each; any other keeps its plain text.
+        content = responses_content(message)
         if content:
             items.append({"role": role or "user", "content": content})
 

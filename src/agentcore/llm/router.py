@@ -119,6 +119,8 @@ def build_llm(settings: Settings) -> LLMClient:
             max_retries=1,
             label="OLLAMA",
             provider="ollama",
+            # A line per file instead of the file: see AzureFoundryClient.
+            attachments=False,
         ),
         models=frozenset(local),
     )
